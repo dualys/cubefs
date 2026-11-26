@@ -9,7 +9,7 @@ An experimental regular-file image store is available separately.
 
 The core library supports `no_std` and depends only on `kpack`. The optional
 `std` feature enables the Unix image store and command-line tool, which also
-use `blake3` and `libc`.
+use `blake3`, `libc`, `amentys-awq`, and `noun`.
 
 ## Install
 
@@ -138,6 +138,63 @@ tool yet. The program currently reads input and restored objects into memory,
 and checks all committed objects when opening the image. There is no deletion,
 garbage collection, or automatic compaction. Keep an independent backup and
 test restoration before relying on any storage.
+
+### AWQ versions
+
+The image store uses the published `amentys-awq` library for persistent branch
+state. A snapshot is an immutable manifest of **all object IDs stored in the
+image at capture time**, in sorted order. Its ID is the BLAKE3 hash of the
+manifest. Object bytes and chunks are not copied when a snapshot is created.
+The current 16 MiB manifest limit allows at most 524287 objects per snapshot.
+The image contains objects, not a filesystem tree: a snapshot does not contain
+filenames or directory structure unless the application stores them in objects.
+
+```sh
+# Capture all objects already stored and initialize the first main branch.
+ROOT=$(cargo run --quiet --features std -- awq init ./memory.cube)
+cargo run --features std -- awq branches ./memory.cube
+cargo run --features std -- awq objects ./memory.cube "$ROOT"
+
+# After adding objects, capture the new inventory and promote it.
+TARGET=$(cargo run --quiet --features std -- awq snapshot ./memory.cube)
+BRANCH=$(cargo run --quiet --features std -- awq deploy ./memory.cube "$TARGET")
+cargo run --features std -- awq set-root ./memory.cube "$BRANCH" "$TARGET"
+cargo run --features std -- awq promote ./memory.cube "$BRANCH"
+
+# Restore an object only if it belongs to the active snapshot.
+cargo run --features std -- awq get-active ./memory.cube <object-id> ./restored-file
+```
+
+`awq snapshots <image>` lists every snapshot ID, including unreferenced
+snapshots; IDs are sorted by hash, not creation time. `awq objects <image>
+<snapshot-id>` lists its object IDs. `awq get <image> <snapshot-id> <object-id>
+<new-output>` restores an object from a chosen snapshot. Both restore commands
+refuse to overwrite an existing output.
+
+`awq ephemeral <image> <snapshot-id> <expiration>` creates a temporary branch.
+`awq sweep <image> <timestamp>` explicitly removes expired temporary branches:
+there is no automatic timer. Expiration and sweep values are caller-supplied
+`u64` timestamps and must use the same units. The sweep never deletes
+snapshots or objects, but may change branch indices; inspect `awq branches`
+before using an index. AWQ permits at most 16 branches, including old main
+branches. A deployment can be promoted only after its root matches its target;
+this equality check does not verify a signature or authenticate the image.
+
+Promotion switches the active snapshot used by `awq get-active`; it does not
+delete objects or change the unrestricted `get` command. Consequently, a later
+snapshot after a rollback still includes every object stored in the image.
+Only `awq get` and `awq get-active` restrict reads to a snapshot. All snapshots
+and branch changes require explicit commands; there is no automatic capture,
+merge, compaction, or KLM integration.
+
+Existing `CUBEVOL1` images remain readable and need no migration. The format
+adds snapshot and AWQ record types: older CubeFS binaries cannot read an image
+after such a record is committed and will reject it. Snapshot and branch
+records are checksummed and committed through the same sync-and-slot protocol
+as objects. Opening verifies snapshot object references and branch roots; a
+missing reference or invalid record is an error. Initializing AWQ publishes its
+snapshot and first branch together. These experimental guarantees do not replace
+independent backups.
 
 Run `cargo test --all-features` for the image and core tests. Check the `no_std`
 core with `cargo check --no-default-features --lib`.

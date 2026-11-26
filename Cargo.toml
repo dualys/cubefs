@@ -8,10 +8,12 @@ version = "0.1.1"
 
 [features]
 default = []
-std = ["dep:blake3", "blake3/std", "dep:libc"]
+std = ["dep:awq", "dep:noun", "dep:blake3", "blake3/std", "dep:libc"]
 
 [dependencies]
 kpack = "0.1.0"
+awq = { package = "amentys-awq", version = "0.1.0", optional = true }
+noun = { version = "0.1.1", optional = true }
 blake3 = { version = "1", default-features = false, optional = true }
 libc = { version = "0.2", optional = true }
 

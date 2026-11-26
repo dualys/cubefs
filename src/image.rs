@@ -1,5 +1,7 @@
 //! Experimental file-backed, content-addressed image storage.
 
+mod versioning;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -16,6 +18,8 @@ const RECORD_MAGIC: &[u8; 4] = b"CBR1";
 const COMMIT_MAGIC: &[u8; 4] = b"CBC1";
 const CHUNK: u8 = 1;
 const OBJECT: u8 = 2;
+const SNAPSHOT: u8 = 3;
+const BRANCH_STATE: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct Record {
@@ -31,6 +35,8 @@ pub struct Image {
     generation: u64,
     chunks: BTreeMap<[u8; 32], Record>,
     objects: BTreeMap<[u8; 32], Record>,
+    snapshots: BTreeMap<[u8; 32], Record>,
+    branches: Option<awq::AwqState>,
     poisoned: bool,
 }
 
@@ -172,6 +178,8 @@ impl Image {
             generation: 0,
             chunks: BTreeMap::new(),
             objects: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            branches: None,
             poisoned: false,
         })
     }
@@ -223,6 +231,8 @@ impl Image {
             generation,
             chunks: BTreeMap::new(),
             objects: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            branches: None,
             poisoned: false,
         };
         image.scan()?;
@@ -294,7 +304,9 @@ impl Image {
                 .map_err(|_| invalid("Record too large"))?;
             if (kind == CHUNK && length > CHUNK_SIZE + 3)
                 || (kind == OBJECT && length > MAX_MANIFEST)
-                || (kind != CHUNK && kind != OBJECT)
+                || (kind == SNAPSHOT && length > MAX_MANIFEST)
+                || (kind == BRANCH_STATE && length > versioning::MAX_BRANCH_STATE)
+                || !matches!(kind, CHUNK | OBJECT | SNAPSHOT | BRANCH_STATE)
             {
                 return Err(invalid("Invalid record type or length"));
             }
@@ -320,18 +332,32 @@ impl Image {
                 body_offset: pos + RECORD_HEADER as u64,
                 body_len: length,
             };
-            if kind == CHUNK {
-                let data = decode_chunk(&body)?;
-                if blake3::hash(&data).as_bytes() != &id {
-                    return Err(invalid("Chunk content hash mismatch"));
+            match kind {
+                CHUNK => {
+                    let data = decode_chunk(&body)?;
+                    if blake3::hash(&data).as_bytes() != &id {
+                        return Err(invalid("Chunk content hash mismatch"));
+                    }
+                    if self.chunks.contains_key(&id) && self.chunk(&id)? != data {
+                        return Err(invalid("Conflicting chunk identity"));
+                    }
+                    self.chunks.insert(id, record);
                 }
-                if self.chunks.contains_key(&id) && self.chunk(&id)? != data {
-                    return Err(invalid("Conflicting chunk identity"));
+                OBJECT => {
+                    self.verify_object(&id, &body)?;
+                    self.objects.insert(id, record);
                 }
-                self.chunks.insert(id, record);
-            } else {
-                self.verify_object(&id, &body)?;
-                self.objects.insert(id, record);
+                SNAPSHOT => {
+                    self.validate_snapshot(&id, &body)?;
+                    self.snapshots.insert(id, record);
+                }
+                BRANCH_STATE => {
+                    if blake3::hash(&body).as_bytes() != &id {
+                        return Err(invalid("Branch state hash mismatch"));
+                    }
+                    self.branches = Some(self.decode_branches(&body)?);
+                }
+                _ => unreachable!("record kind was validated"),
             }
             pos = end;
         }
@@ -433,6 +459,12 @@ impl Image {
             body.extend_from_slice(&chunk_id);
         }
         let record = self.append(OBJECT, &id, &body)?;
+        self.commit(next_generation)?;
+        self.objects.insert(id, record);
+        Ok(id)
+    }
+
+    fn commit(&mut self, next_generation: u64) -> io::Result<()> {
         let result = (|| {
             self.file.sync_all()?;
             let slot_offset = 64 + (next_generation % 2) * 64;
@@ -446,8 +478,7 @@ impl Image {
             return Err(error);
         }
         self.generation = next_generation;
-        self.objects.insert(id, record);
-        Ok(id)
+        Ok(())
     }
 
     /// Reconstruct and verify an object.
