@@ -1,6 +1,7 @@
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 
-#[cfg(test)]
+#[cfg(all(feature = "std", unix))]
+pub mod image;
 
 /// # Fields
 /// - `seq`: Sequence of the checkpoint
@@ -237,52 +238,220 @@ impl<'a> KpackReader<'a> {
     where
         F: FnMut([u8; 32]) -> Result<&'a [u8], &'static str>,
     {
-        // 1. Trouver l'Extent
-        let extent = self.find_extent(offset).ok_or("Offset out of bounds")?;
+        self.read_into_section_indexed(
+            offset,
+            section_buffer,
+            |extent, index| {
+                if index == 0 {
+                    Ok(extent.first_chunk_id)
+                } else {
+                    Err("A chunk index resolver is required for multi-chunk extents")
+                }
+            },
+            &mut fetch_chunk,
+        )
+    }
 
-        let chunk_size: u64 = 65536;
-        let chunk_index =
-            u32::try_from((offset - extent.file_off) / chunk_size).unwrap_or_default();
-
-        if chunk_index >= extent.count {
-            return Err("Chunk corrupted or invalid");
+    /// Reads across chunks and extents using an explicit resolver for each chunk ID.
+    pub fn read_into_section_indexed<F, R>(
+        &self,
+        offset: u64,
+        section_buffer: &mut [u8],
+        mut resolve_chunk: R,
+        mut fetch_chunk: F,
+    ) -> Result<usize, &'static str>
+    where
+        F: FnMut([u8; 32]) -> Result<&'a [u8], &'static str>,
+        R: FnMut(&Extent, u32) -> Result<[u8; 32], &'static str>,
+    {
+        const CHUNK_SIZE: u64 = 65536;
+        if section_buffer.is_empty() {
+            return Ok(0);
         }
-
-        let target_chunk_hash = extent.first_chunk_id;
-        let recipe_buffer = fetch_chunk(target_chunk_hash)?;
-
-        if recipe_buffer.is_empty() {
-            return Err("Recipe buffer is empty");
+        let mut position = offset;
+        let mut written = 0;
+        let mut chunk = [0u8; CHUNK_SIZE as usize];
+        while written < section_buffer.len() {
+            let extent = self.find_extent(position).ok_or("Offset out of bounds")?;
+            if extent.count == 0 || extent.last_len == 0 || u64::from(extent.last_len) > CHUNK_SIZE
+            {
+                return Err("Invalid extent");
+            }
+            let expected_len = (u64::from(extent.count) - 1)
+                .checked_mul(CHUNK_SIZE)
+                .and_then(|len| len.checked_add(u64::from(extent.last_len)))
+                .ok_or("Invalid extent length")?;
+            if extent.len != expected_len {
+                return Err("Extent length does not match its chunks");
+            }
+            let relative = position - extent.file_off;
+            let index = u32::try_from(relative / CHUNK_SIZE).map_err(|_| "Invalid chunk index")?;
+            if index >= extent.count {
+                return Err("Invalid chunk index");
+            }
+            let chunk_len = if index == extent.count - 1 {
+                extent.last_len as usize
+            } else {
+                CHUNK_SIZE as usize
+            };
+            let recipe = fetch_chunk(resolve_chunk(extent, index)?)?;
+            if recipe.len() < 3 {
+                return Err("Truncated KPACK recipe");
+            }
+            let opcode = kpack::Opcode::from_u8(recipe[0]).ok_or("Unknown KPACK opcode")?;
+            let param = u32::from(u16::from_le_bytes([recipe[1], recipe[2]]));
+            let payload = &recipe[3..];
+            match opcode {
+                kpack::Opcode::Lit if param as usize >= chunk_len && payload.len() >= chunk_len => {
+                }
+                kpack::Opcode::Rle if param as usize >= chunk_len && !payload.is_empty() => {}
+                kpack::Opcode::Xor | kpack::Opcode::Rs if payload.len() >= chunk_len => {}
+                kpack::Opcode::Seed if payload.is_empty() => {}
+                kpack::Opcode::Seed if payload.len() >= 2 => {
+                    let count = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+                    if payload.len() < 2 + count * 3 {
+                        return Err("Truncated seed patches");
+                    }
+                    for patch in payload[2..2 + count * 3].as_chunks::<3>().0 {
+                        if u16::from_le_bytes([patch[0], patch[1]]) as usize >= chunk_len {
+                            return Err("Seed patch outside chunk");
+                        }
+                    }
+                }
+                kpack::Opcode::Delta | kpack::Opcode::Dict => {
+                    return Err("KPACK recipe requires a reference");
+                }
+                _ => return Err("Truncated or invalid KPACK recipe"),
+            }
+            kpack::execute(&opcode, param, payload, &mut chunk[..chunk_len], None);
+            let within = (relative % CHUNK_SIZE) as usize;
+            let count = (chunk_len - within).min(section_buffer.len() - written);
+            section_buffer[written..written + count]
+                .copy_from_slice(&chunk[within..within + count]);
+            written += count;
+            position = position
+                .checked_add(count as u64)
+                .ok_or("Offset overflow")?;
         }
-        let opcode_val = recipe_buffer[0];
-        let opcode = kpack::Opcode::from_u8(opcode_val).ok_or("Unknown KPACK opcode")?;
-        let param = if recipe_buffer.len() >= 3 {
-            u32::from(u16::from_le_bytes([recipe_buffer[1], recipe_buffer[2]]))
-        } else {
-            0
-        };
-        let payload = if recipe_buffer.len() > 3 {
-            &recipe_buffer[3..]
-        } else {
-            &[]
-        };
-
-        kpack::execute(&opcode, param, payload, section_buffer, None);
-
-        Ok(section_buffer.len())
+        Ok(written)
     }
 
     /// Find the extent that contains the given offset.
     fn find_extent(&self, offset: u64) -> Option<&Extent> {
         self.extents
             .iter()
-            .find(|ext| offset >= ext.file_off && offset < ext.file_off + ext.len)
+            .find(|ext| offset >= ext.file_off && offset - ext.file_off < ext.len)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_respects_offsets_and_extent_boundaries() {
+        let extents = [
+            Extent {
+                file_off: 0,
+                len: 6,
+                first_chunk_id: [1; 32],
+                count: 1,
+                last_len: 6,
+            },
+            Extent {
+                file_off: 6,
+                len: 4,
+                first_chunk_id: [2; 32],
+                count: 1,
+                last_len: 4,
+            },
+        ];
+        let first = [0, 6, 0, b'A', b'B', b'C', b'D', b'E', b'F'];
+        let second = [0, 4, 0, b'G', b'H', b'I', b'J'];
+        let mut output = [0; 5];
+        KpackReader::new(&extents)
+            .read_into_section(3, &mut output, |id| {
+                if id == [1; 32] {
+                    Ok(&first)
+                } else {
+                    Ok(&second)
+                }
+            })
+            .unwrap();
+        assert_eq!(&output, b"DEFGH");
+    }
+
+    #[test]
+    fn indexed_reader_resolves_the_actual_chunk() {
+        let extents = [Extent {
+            file_off: 0,
+            len: 65540,
+            first_chunk_id: [1; 32],
+            count: 2,
+            last_len: 4,
+        }];
+        let first = [3, 1, 0];
+        let second = [0, 4, 0, b'W', b'X', b'Y', b'Z'];
+        let reader = KpackReader::new(&extents);
+        let mut actual = [0; 6];
+        reader
+            .read_into_section_indexed(
+                65534,
+                &mut actual,
+                |_, index| Ok([index as u8 + 1; 32]),
+                |id| {
+                    if id == [1; 32] {
+                        Ok(&first)
+                    } else {
+                        Ok(&second)
+                    }
+                },
+            )
+            .unwrap();
+        let mut decoded = [0; 65536];
+        kpack::execute(&kpack::Opcode::Seed, 1, &[], &mut decoded, None);
+        assert_eq!(&actual[..2], &decoded[65534..]);
+        assert_eq!(&actual[2..], b"WXYZ");
+        assert!(
+            reader
+                .read_into_section(65536, &mut actual[..1], |_| Ok(&first))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reader_rejects_bad_recipes_and_missing_references() {
+        let extents = [Extent {
+            file_off: 0,
+            len: 4,
+            first_chunk_id: [1; 32],
+            count: 1,
+            last_len: 4,
+        }];
+        let reader = KpackReader::new(&extents);
+        let mut out = [0; 4];
+        assert!(
+            reader
+                .read_into_section(0, &mut out, |_| Ok(&[0, 4]))
+                .is_err()
+        );
+        assert!(
+            reader
+                .read_into_section(0, &mut out, |_| Ok(&[0, 4, 0, 1]))
+                .is_err()
+        );
+        assert!(
+            reader
+                .read_into_section(0, &mut out, |_| Ok(&[1, 0, 0]))
+                .is_err()
+        );
+        assert!(
+            reader
+                .read_into_section(0, &mut out, |_| Ok(&[4, 0, 0]))
+                .is_err()
+        );
+    }
+
     #[test]
     fn test_extent_resolution() {
         let extents = [
